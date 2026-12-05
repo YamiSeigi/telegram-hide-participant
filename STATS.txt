@@ -1,0 +1,37 @@
+Base commit: fb0e62ba8a147f0821da6aa63c09da7d79a10111 (TelegramMessenger/Telegram-iOS)
+Commits:
+  0737024e00 feat: hide messages from a group participant (client-side)
+  1c06a3ade4 fix: drop an author's revealed messages when hiding or unhiding them
+  1d7ff7e12f refactor: hide-participant behind --concepts-hide-participant, slimmer hooks
+  238d1b6893 fix: hide-participant review findings
+  c01197c7f1 feat(hide-participant): collapse consecutive runs, native pill UI, review fixes
+  4cf3331b1d fix(hide-participant): undo toast, inline guard, thread split, pill hit-test, date jump
+  9c0eaffa57 Add explanatory footer to Hidden Members list
+  565778c35a Add tap action sheet in Hidden Members list (Show Messages / View Profile)
+
+New files:      7
+Changed files:  13
+Hooks patch:     13 files changed, 191 insertions(+), 22 deletions(-)
+Whole feature:   20 files changed, 1245 insertions(+), 22 deletions(-)
+
+ submodules/AccountContext/Sources/ChatController.swift                      |  14 +-
+ submodules/TelegramCore/Sources/Settings/HiddenGroupMessagesSettings.swift  | 279 ++++++++++++++++++++++++++++++++++++
+ submodules/TelegramCore/Sources/SyncCore/SyncCore_Namespaces.swift          |   6 +
+ submodules/TelegramUI/BUILD                                                 |   1 +
+ .../Components/Chat/ChatHistoryEntry/Sources/ChatHistoryEntry.swift         |  31 +++-
+ submodules/TelegramUI/Components/Chat/HiddenGroupMessages/BUILD             |  34 +++++
+ .../Chat/HiddenGroupMessages/Sources/HiddenGroupMembersListScreen.swift     | 241 +++++++++++++++++++++++++++++++
+ .../HiddenGroupMessages/Sources/HiddenGroupMessagePlaceholderItem.swift     | 254 ++++++++++++++++++++++++++++++++
+ .../Chat/HiddenGroupMessages/Sources/HiddenGroupMessagesContextMenu.swift   |  77 ++++++++++
+ .../Chat/HiddenGroupMessages/Sources/HiddenGroupMessagesHistory.swift       |  89 ++++++++++++
+ .../Chat/HiddenGroupMessages/Sources/HiddenGroupMessagesStrings.swift       |  80 +++++++++++
+ .../ChatControllerInteraction/Sources/ChatControllerInteraction.swift       |   5 +
+ submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/BUILD              |   1 +
+ .../Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoInteraction.swift    |   3 +
+ .../Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift   |  10 +-
+ .../Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift         |  29 +++-
+ submodules/TelegramUI/Sources/ChatController.swift                          |   5 +
+ submodules/TelegramUI/Sources/ChatHistoryEntriesForView.swift               |  26 +++-
+ submodules/TelegramUI/Sources/ChatHistoryListNode.swift                     |  68 +++++++--
+ submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift          |  14 +-
+ 20 files changed, 1245 insertions(+), 22 deletions(-)

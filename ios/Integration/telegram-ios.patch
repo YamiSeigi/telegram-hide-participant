@@ -1,0 +1,642 @@
+diff --git a/submodules/AccountContext/Sources/ChatController.swift b/submodules/AccountContext/Sources/ChatController.swift
+index 1fca36ca9d..4b32cc812a 100644
+--- a/submodules/AccountContext/Sources/ChatController.swift
++++ b/submodules/AccountContext/Sources/ChatController.swift
+@@ -70,6 +70,8 @@ public final class ChatMessageItemAssociatedData: Equatable {
+     public let accountCountry: String?
+     public let isParticipant: Bool
+     public let invitedOn: Int32?
++    public let hiddenGroupMessageAuthors: Set<EnginePeer.Id>
++    public let revealedHiddenGroupMessages: Set<EngineMessage.Id>
+     
+     public init(
+         automaticDownloadPeerType: MediaAutoDownloadPeerType,
+@@ -111,7 +113,9 @@ public final class ChatMessageItemAssociatedData: Equatable {
+         showTextAsPlaceholder: Bool = false,
+         accountCountry: String? = nil,
+         isParticipant: Bool = false,
+-        invitedOn: Int32? = nil
++        invitedOn: Int32? = nil,
++        hiddenGroupMessageAuthors: Set<EnginePeer.Id> = Set(),
++        revealedHiddenGroupMessages: Set<EngineMessage.Id> = Set()
+     ) {
+         self.automaticDownloadPeerType = automaticDownloadPeerType
+         self.automaticDownloadPeerId = automaticDownloadPeerId
+@@ -153,6 +157,8 @@ public final class ChatMessageItemAssociatedData: Equatable {
+         self.accountCountry = accountCountry
+         self.isParticipant = isParticipant
+         self.invitedOn = invitedOn
++        self.hiddenGroupMessageAuthors = hiddenGroupMessageAuthors
++        self.revealedHiddenGroupMessages = revealedHiddenGroupMessages
+     }
+     
+     public static func == (lhs: ChatMessageItemAssociatedData, rhs: ChatMessageItemAssociatedData) -> Bool {
+@@ -264,6 +270,12 @@ public final class ChatMessageItemAssociatedData: Equatable {
+         if lhs.invitedOn != rhs.invitedOn {
+             return false
+         }
++        if lhs.hiddenGroupMessageAuthors != rhs.hiddenGroupMessageAuthors {
++            return false
++        }
++        if lhs.revealedHiddenGroupMessages != rhs.revealedHiddenGroupMessages {
++            return false
++        }
+         return true
+     }
+ }
+diff --git a/submodules/TelegramCore/Sources/SyncCore/SyncCore_Namespaces.swift b/submodules/TelegramCore/Sources/SyncCore/SyncCore_Namespaces.swift
+index 50e467d603..452d8f334e 100644
+--- a/submodules/TelegramCore/Sources/SyncCore/SyncCore_Namespaces.swift
++++ b/submodules/TelegramCore/Sources/SyncCore/SyncCore_Namespaces.swift
+@@ -353,6 +353,7 @@ private enum PreferencesKeyValues: Int32 {
+     case webBrowserSettings = 49
+     case communitiesState = 50
+     case unreadCounterTagsState = 51
++    case hiddenGroupMessages = 52
+ }
+ 
+ public func applicationSpecificPreferencesKey(_ value: Int32) -> ValueBoxKey {
+@@ -380,6 +381,11 @@ public struct PreferencesKeys {
+         return key
+     }()
+     
++    public static let hiddenGroupMessages: ValueBoxKey = {
++        let key = ValueBoxKey(length: 4)
++        key.setInt32(0, value: PreferencesKeyValues.hiddenGroupMessages.rawValue)
++        return key
++    }()
+     public static let suggestedLocalization: ValueBoxKey = {
+         let key = ValueBoxKey(length: 4)
+         key.setInt32(0, value: PreferencesKeyValues.suggestedLocalization.rawValue)
+diff --git a/submodules/TelegramUI/BUILD b/submodules/TelegramUI/BUILD
+index 75245702cc..a48448c5ff 100644
+--- a/submodules/TelegramUI/BUILD
++++ b/submodules/TelegramUI/BUILD
+@@ -365,6 +365,7 @@ swift_library(
+         "//submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode",
+         "//submodules/TelegramUI/Components/Chat/ChatMessageBubbleContentNode",
+         "//submodules/TelegramUI/Components/Chat/ChatHistoryEntry",
++        "//submodules/TelegramUI/Components/Chat/HiddenGroupMessages",
+         "//submodules/TelegramUI/Components/Chat/ChatMessageItemCommon",
+         "//submodules/TelegramUI/Components/Chat/ChatMessageTextBubbleContentNode",
+         "//submodules/TelegramUI/Components/Chat/EditableTokenListNode",
+diff --git a/submodules/TelegramUI/Components/Chat/ChatHistoryEntry/Sources/ChatHistoryEntry.swift b/submodules/TelegramUI/Components/Chat/ChatHistoryEntry/Sources/ChatHistoryEntry.swift
+index f703e613ff..07e102145c 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatHistoryEntry/Sources/ChatHistoryEntry.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatHistoryEntry/Sources/ChatHistoryEntry.swift
+@@ -25,8 +25,20 @@ public struct ChatMessageEntryAttributes: Equatable {
+     /// of the album entry it becomes. The entry keeps that identity, so the album replaces it in place
+     /// rather than as a new row (a row held where it was scrolled to would otherwise be lost).
+     public var groupStableId: Int64?
++    /// The message's author is hidden by the "hide group participant messages" feature: the entry
++    /// renders as a compact placeholder pill. Load-bearing for the entry's `stableId`: the flag
++    /// gives the entry a guaranteed distinct id so toggling hide produces a delete+insert pair
++    /// (ListView reuses the node on updates, so a same-id item class swap would hit `updateNode`'s
++    /// foreign-node assert).
++    public var isHiddenPlaceholder: Bool
++    /// All message ids folded into this placeholder pill (non-empty when consecutive hidden
++    /// messages from the same author on the same day are merged into one row).
++    public var hiddenPlaceholderMessageIds: [EngineMessage.Id]
++    /// Highest message index covered by this placeholder pill, used to advance read state when
++    /// scrolling past hidden messages at the bottom of a chat.
++    public var hiddenPlaceholderMaxIndex: EngineMessage.Index?
+     
+-    public init(rank: CachedChannelAdminRank?, isContact: Bool, contentTypeHint: ChatMessageEntryContentType, updatingMedia: ChatUpdatingMessageMedia?, isPlaying: Bool, isCentered: Bool, authorStoryStats: EnginePeerStoryStats?, displayContinueThreadFooter: Bool, pinToTop: Bool, isGiftMessageComposerPreview: Bool = false) {
++    public init(rank: CachedChannelAdminRank?, isContact: Bool, contentTypeHint: ChatMessageEntryContentType, updatingMedia: ChatUpdatingMessageMedia?, isPlaying: Bool, isCentered: Bool, authorStoryStats: EnginePeerStoryStats?, displayContinueThreadFooter: Bool, pinToTop: Bool, isGiftMessageComposerPreview: Bool = false, isHiddenPlaceholder: Bool = false, hiddenPlaceholderMessageIds: [EngineMessage.Id] = [], hiddenPlaceholderMaxIndex: EngineMessage.Index? = nil) {
+         self.rank = rank
+         self.isContact = isContact
+         self.contentTypeHint = contentTypeHint
+@@ -38,6 +50,9 @@ public struct ChatMessageEntryAttributes: Equatable {
+         self.pinToTop = pinToTop
+         self.isGiftMessageComposerPreview = isGiftMessageComposerPreview
+         self.groupStableId = nil
++        self.isHiddenPlaceholder = isHiddenPlaceholder
++        self.hiddenPlaceholderMessageIds = hiddenPlaceholderMessageIds
++        self.hiddenPlaceholderMaxIndex = hiddenPlaceholderMaxIndex
+     }
+     
+     public init() {
+@@ -52,6 +67,9 @@ public struct ChatMessageEntryAttributes: Equatable {
+         self.pinToTop = false
+         self.isGiftMessageComposerPreview = false
+         self.groupStableId = nil
++        self.isHiddenPlaceholder = false
++        self.hiddenPlaceholderMessageIds = []
++        self.hiddenPlaceholderMaxIndex = nil
+     }
+ }
+ 
+@@ -71,6 +89,12 @@ public enum ChatHistoryEntry: Identifiable, Comparable {
+     public var stableId: UInt64 {
+         switch self {
+         case let .MessageEntry(message, _, _, _, _, attributes):
++            if attributes.isHiddenPlaceholder {
++                if let groupStableId = attributes.groupStableId {
++                    return (UInt64(bitPattern: groupStableId) | (UInt64(2) << 40)) ^ (UInt64(1) << 43)
++                }
++                return UInt64(message.stableId) | ((UInt64(8) << 40))
++            }
+             if let groupStableId = attributes.groupStableId {
+                 return UInt64(bitPattern: groupStableId) | ((UInt64(2) << 40))
+             }
+@@ -84,7 +108,10 @@ public enum ChatHistoryEntry: Identifiable, Comparable {
+                 type = 4
+             }
+             return UInt64(message.stableId) | ((type << 40))
+-        case let .MessageGroupEntry(groupInfo, _, _):
++        case let .MessageGroupEntry(groupInfo, messages, _):
++            if let first = messages.first, first.3.isHiddenPlaceholder {
++                return (UInt64(bitPattern: groupInfo) | (UInt64(2) << 40)) ^ (UInt64(1) << 43)
++            }
+             return UInt64(bitPattern: groupInfo) | ((UInt64(2) << 40))
+         case .UnreadEntry:
+             return UInt64(4) << 40
+diff --git a/submodules/TelegramUI/Components/ChatControllerInteraction/Sources/ChatControllerInteraction.swift b/submodules/TelegramUI/Components/ChatControllerInteraction/Sources/ChatControllerInteraction.swift
+index 7da91425a8..3912ae1226 100644
+--- a/submodules/TelegramUI/Components/ChatControllerInteraction/Sources/ChatControllerInteraction.swift
++++ b/submodules/TelegramUI/Components/ChatControllerInteraction/Sources/ChatControllerInteraction.swift
+@@ -337,6 +337,9 @@ public final class ChatControllerInteraction: ChatControllerInteractionProtocol
+     public let openRankInfo: (EnginePeer, ChatRankInfoScreenRole, String) -> Void
+     public let openSetPeerAvatar: () -> Void
+     public let displayPollRestrictedToast: (EngineMessage.Id) -> Void
++    /// Persist a reveal of hidden group participants' messages (tap on a placeholder pill).
++    /// Wired by ChatController; no-op elsewhere.
++    public let revealHiddenGroupMessages: (EnginePeer.Id, [EngineMessage.Id]) -> Void
+     
+     public var canPlayMedia: Bool = false
+     public var hiddenMedia: [EngineMessage.Id: [EngineRawMedia]] = [:]
+@@ -524,6 +527,7 @@ public final class ChatControllerInteraction: ChatControllerInteractionProtocol
+         openRankInfo: @escaping (EnginePeer, ChatRankInfoScreenRole, String) -> Void,
+         openSetPeerAvatar: @escaping () -> Void,
+         displayPollRestrictedToast: @escaping (EngineMessage.Id) -> Void,
++        revealHiddenGroupMessages: @escaping (EnginePeer.Id, [EngineMessage.Id]) -> Void = { _, _ in },
+         automaticMediaDownloadSettings: MediaAutoDownloadSettings,
+         pollActionState: ChatInterfacePollActionState,
+         stickerSettings: ChatInterfaceStickerSettings,
+@@ -659,6 +663,7 @@ public final class ChatControllerInteraction: ChatControllerInteractionProtocol
+         self.openRankInfo = openRankInfo
+         self.openSetPeerAvatar = openSetPeerAvatar
+         self.displayPollRestrictedToast = displayPollRestrictedToast
++        self.revealHiddenGroupMessages = revealHiddenGroupMessages
+         
+         self.automaticMediaDownloadSettings = automaticMediaDownloadSettings
+         
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/BUILD b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/BUILD
+index 0ca07f27e2..37a71127de 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/BUILD
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/BUILD
+@@ -35,6 +35,7 @@ swift_library(
+         "//submodules/TelegramUI/Components/ChatListHeaderComponent",
+         "//submodules/ChatListUI",
+         "//submodules/TelegramUI/Components/Chat/ChatMessageItemView",
++        "//submodules/TelegramUI/Components/Chat/HiddenGroupMessages",
+         "//submodules/ChatPresentationInterfaceState",
+         "//submodules/TelegramUI/Components/ChatScheduleTimeController",
+         "//submodules/TelegramUI/Components/ChatTimerScreen",
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoInteraction.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoInteraction.swift
+index a4c97ad1f5..0098fc9e01 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoInteraction.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoInteraction.swift
+@@ -21,6 +21,7 @@ final class PeerInfoInteraction {
+     let resetCustomPhoto: () -> Void
+     let openAddContact: () -> Void
+     let updateBlocked: (Bool) -> Void
++    let openHiddenMembers: () -> Void
+     let openReport: (PeerInfoReportType) -> Void
+     let openDeleteReaction: (EngineMessage.Id) -> Void
+     let openShareBot: () -> Void
+@@ -102,6 +103,7 @@ final class PeerInfoInteraction {
+         openChat: @escaping (EnginePeer.Id?) -> Void,
+         openAddContact: @escaping () -> Void,
+         updateBlocked: @escaping (Bool) -> Void,
++        openHiddenMembers: @escaping () -> Void = {},
+         openReport: @escaping (PeerInfoReportType) -> Void,
+         openDeleteReaction: @escaping (EngineMessage.Id) -> Void,
+         openShareBot: @escaping () -> Void,
+@@ -182,6 +184,7 @@ final class PeerInfoInteraction {
+         self.openChat = openChat
+         self.openAddContact = openAddContact
+         self.updateBlocked = updateBlocked
++        self.openHiddenMembers = openHiddenMembers
+         self.openReport = openReport
+         self.openDeleteReaction = openDeleteReaction
+         self.openShareBot = openShareBot
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift
+index 34f2377098..873d860072 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift
+@@ -16,6 +16,7 @@ import WebUI
+ import AvatarNode
+ import PeerNameColorItem
+ import BoostLevelIconComponent
++import HiddenGroupMessages
+ 
+ private let enabledPublicBioEntities: EnabledEntityTypes = [.allUrl, .mention, .hashtag]
+ private let enabledPrivateBioEntities: EnabledEntityTypes = [.internalUrl, .mention, .hashtag]
+@@ -64,7 +65,8 @@ func infoItems(
+     callMessages: [EngineMessage],
+     chatLocation: ChatLocation,
+     isOpenedFromChat: Bool,
+-    isMyProfile: Bool
++    isMyProfile: Bool,
++    hiddenGroupMembersCount: Int = 0
+ ) -> [(AnyHashable, [PeerInfoScreenItem])] {
+     guard let data = data else {
+         return []
+@@ -845,6 +847,12 @@ func infoItems(
+         }
+     }
+     
++    if hiddenGroupMembersCount > 0, data.peer?.isHiddenGroupMessagesGroup == true {
++        items[.peerSettings]!.append(PeerInfoScreenDisclosureItem(id: "ItemHiddenGroupMembers", label: .text("\(hiddenGroupMembersCount)"), text: HiddenGroupMessagesStrings.hiddenMembersTitle(presentationData.strings), icon: PresentationResourcesSettings.block, action: {
++            interaction.openHiddenMembers()
++        }))
++    }
++    
+     if let peer = data.peer, let members = data.members, case let .shortList(_, memberList) = members {
+         var canAddMembers = false
+         if case let .legacyGroup(group) = data.peer {
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift
+index 8c4a24b72d..5ab504c941 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift
+@@ -43,6 +43,7 @@ import ChatListUI
+ import CallListUI
+ import AccountUtils
+ import PassportUI
++import HiddenGroupMessages
+ import DeviceAccess
+ import LegacyMediaPickerUI
+ import TelegramNotices
+@@ -357,6 +358,8 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
+     let reactionSourceMessageId: EngineMessage.Id?
+     let sourceMessageId: EngineMessage.Id?
+     var canDeleteReaction = false
++    var hiddenGroupMessagesCountValue = 0
++    let hiddenGroupMessagesDisposable = MetaDisposable()
+     var dataDisposable: Disposable?
+     
+     let activeActionDisposable = MetaDisposable()
+@@ -546,6 +549,9 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
+             updateBlocked: { [weak self] block in
+                 self?.updateBlocked(block: block)
+             },
++            openHiddenMembers: { [weak self] in
++                self?.openHiddenMembers()
++            },
+             openReport: { [weak self] type in
+                 self?.openReport(type: type, contextController: nil, backAction: nil)
+             },
+@@ -2579,6 +2585,20 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
+ 
+         self.refreshMessageTagStatsDisposable = context.engine.messages.refreshMessageTagStats(peerId: peerId, threadId: chatLocation.threadId, tags: [.video, .photo, .gif, .music, .voiceOrInstantVideo, .webPage, .file, .polls]).startStrict()
+         
++        // Hide Messages concept: hidden member count for the group profile's Hidden Members row.
++        self.hiddenGroupMessagesDisposable.set((hiddenGroupMessagesCount(account: context.account, groupId: hiddenGroupMessagesGroupId(peerId))
++        |> deliverOnMainQueue).startStrict(next: { [weak self] count in
++            guard let strongSelf = self else {
++                return
++            }
++            if strongSelf.hiddenGroupMessagesCountValue != count {
++                strongSelf.hiddenGroupMessagesCountValue = count
++                if let (layout, navigationHeight) = strongSelf.validLayout {
++                    strongSelf.containerLayoutUpdated(layout: layout, navigationHeight: navigationHeight, transition: .immediate)
++                }
++            }
++        }))
++        
+         if peerId.namespace == Namespaces.Peer.CloudChannel {
+             self.translationStateDisposable = (chatTranslationState(context: context, peerId: peerId, threadId: nil)
+             |> deliverOnMainQueue).startStrict(next: { [weak self] translationState in
+@@ -2688,6 +2708,7 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
+     
+     deinit {
+         self.dataDisposable?.dispose()
++        self.hiddenGroupMessagesDisposable.dispose()
+         self.walletStickersPreloadDisposable.dispose()
+         self.hiddenMediaDisposable?.dispose()
+         self.activeActionDisposable.dispose()
+@@ -3552,6 +3573,10 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
+         })
+     }
+     
++    func openHiddenMembers() {
++        self.controller?.push(hiddenGroupMembersListController(context: self.context, groupId: self.peerId))
++    }
++    
+     func updateBlocked(block: Bool) {
+         let _ = (getUserPeer(engine: self.context.engine, peerId: self.peerId)
+         |> take(1)
+@@ -5667,7 +5692,7 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
+             insets.left += sideInsets.sectionLeft
+             insets.right += sideInsets.sectionRight
+             
+-            let items = self.isSettings ? settingsItems(data: self.data, context: self.context, presentationData: self.presentationData, interaction: self.interaction, isExpanded: self.headerNode.isAvatarExpanded) : infoItems(data: self.data, context: self.context, presentationData: self.presentationData, interaction: self.interaction, reactionSourceMessageId: self.reactionSourceMessageId, canDeleteReaction: self.canDeleteReaction, callMessages: self.callMessages, chatLocation: self.chatLocation, isOpenedFromChat: self.isOpenedFromChat, isMyProfile: self.isMyProfile)
++            let items = self.isSettings ? settingsItems(data: self.data, context: self.context, presentationData: self.presentationData, interaction: self.interaction, isExpanded: self.headerNode.isAvatarExpanded) : infoItems(data: self.data, context: self.context, presentationData: self.presentationData, interaction: self.interaction, reactionSourceMessageId: self.reactionSourceMessageId, canDeleteReaction: self.canDeleteReaction, callMessages: self.callMessages, chatLocation: self.chatLocation, isOpenedFromChat: self.isOpenedFromChat, isMyProfile: self.isMyProfile, hiddenGroupMembersCount: self.hiddenGroupMessagesCountValue)
+             
+             contentHeight += headerHeight
+             if !((self.isSettings || self.isMyProfile) && self.state.isEditing) {
+@@ -6637,7 +6662,7 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
+         switchToGiftsTarget: PeerInfoSwitchToGiftsTarget? = nil,
+         switchToGroupsInCommon: Bool = false,
+         switchToStoryFolder: Int64? = nil,
+-        switchToMediaTarget: PeerInfoSwitchToMediaTarget? = nil,
++        switchToMediaTarget: PeerInfoSwitchToMediaTarget? = nil
+     ) {
+         self.context = context
+         self.updatedPresentationData = updatedPresentationData
+diff --git a/submodules/TelegramUI/Sources/ChatController.swift b/submodules/TelegramUI/Sources/ChatController.swift
+index 5fe58bbf51..f64278952c 100644
+--- a/submodules/TelegramUI/Sources/ChatController.swift
++++ b/submodules/TelegramUI/Sources/ChatController.swift
+@@ -6049,6 +6049,11 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+                 return
+             }
+             self.displayPollRestrictedToast(messageId: messageId)
++        }, revealHiddenGroupMessages: { [weak self] authorId, messageIds in
++            guard let self, let groupId = self.chatLocation.peerId else {
++                return
++            }
++            let _ = revealHiddenGroupMessagesInteractively(account: self.context.account, groupId: groupId, authorId: authorId, messageIds: messageIds).startStandalone()
+         }, automaticMediaDownloadSettings: self.automaticMediaDownloadSettings, pollActionState: ChatInterfacePollActionState(), stickerSettings: self.stickerSettings, presentationContext: ChatPresentationContext(context: context, backgroundNode: self.chatBackgroundNode))
+         controllerInteraction.enableFullTranslucency = context.sharedContext.energyUsageSettings.fullTranslucency
+         
+diff --git a/submodules/TelegramUI/Sources/ChatHistoryEntriesForView.swift b/submodules/TelegramUI/Sources/ChatHistoryEntriesForView.swift
+index b32f929d06..43d1e083cc 100644
+--- a/submodules/TelegramUI/Sources/ChatHistoryEntriesForView.swift
++++ b/submodules/TelegramUI/Sources/ChatHistoryEntriesForView.swift
+@@ -7,6 +7,7 @@ import Emoji
+ import AccountContext
+ import TelegramPresentationData
+ import ChatHistoryEntry
++import HiddenGroupMessages
+ import ChatMessageItemCommon
+ import TextFormat
+ import Markdown
+@@ -141,6 +142,16 @@ func chatHistoryEntriesForView(
+     }
+     
+     var count = 0
++    
++    // "Hide group participant messages": messages from hidden authors collapse into a placeholder
++    // strip (bubbles mode only; the factory swaps the item class based on the flag, and the flag
++    // also gives the entry its own stableId type bit so the swap is a delete+insert, not an update).
++    let hiddenGroupMessageAuthors: Set<PeerId> = (groupMessages && !associatedData.isInline) ? associatedData.hiddenGroupMessageAuthors : Set()
++    let revealedHiddenGroupMessages: Set<MessageId> = (groupMessages && !associatedData.isInline) ? associatedData.revealedHiddenGroupMessages : Set()
++    func isHiddenPlaceholderMessage(_ message: Message) -> Bool {
++        return isHiddenGroupMessagePlaceholder(message, chatPeerId: location.peerId, hiddenAuthors: hiddenGroupMessageAuthors, revealed: revealedHiddenGroupMessages)
++    }
++    
+     loop: for entry in view.entries {
+         var message = entry.message.withAppliedEphemeralReplacementMessage()
+         var isRead = entry.isRead
+@@ -264,7 +275,7 @@ func chatHistoryEntriesForView(
+                     isCentered = link.isCentered
+                 }
+                 
+-                let attributes = ChatMessageEntryAttributes(rank: adminRank, isContact: entry.attributes.authorIsContact, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: message.index == associatedData.currentlyPlayingMessageId, isCentered: isCentered, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: pinToTop)
++                let attributes = ChatMessageEntryAttributes(rank: adminRank, isContact: entry.attributes.authorIsContact, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: message.index == associatedData.currentlyPlayingMessageId, isCentered: isCentered, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: pinToTop, isHiddenPlaceholder: isHiddenPlaceholderMessage(message))
+                 
+                 let groupStableId = currentState.messageGroupStableId(messageStableId: message.stableId, groupId: messageGroupingKey, isLocal: Namespaces.Message.allLocal.contains(message.id.namespace))
+                 var found = false
+@@ -318,7 +329,7 @@ func chatHistoryEntriesForView(
+                     isCentered = link.isCentered
+                 }
+                 
+-                entries.append(.MessageEntry(message, presentationData, isRead, entry.location, selection, ChatMessageEntryAttributes(rank: adminRank, isContact: entry.attributes.authorIsContact, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: message.index == associatedData.currentlyPlayingMessageId, isCentered: isCentered, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: pinToTop)))
++                entries.append(.MessageEntry(message, presentationData, isRead, entry.location, selection, ChatMessageEntryAttributes(rank: adminRank, isContact: entry.attributes.authorIsContact, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: message.index == associatedData.currentlyPlayingMessageId, isCentered: isCentered, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: pinToTop, isHiddenPlaceholder: isHiddenPlaceholderMessage(message))))
+             }
+         } else {
+             let selection: ChatHistoryMessageSelection
+@@ -328,7 +339,7 @@ func chatHistoryEntriesForView(
+                 selection = .none
+             }
+             
+-            entries.append(.MessageEntry(message, presentationData, isRead, entry.location, selection, ChatMessageEntryAttributes(rank: adminRank, isContact: entry.attributes.authorIsContact, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: message.index == associatedData.currentlyPlayingMessageId, isCentered: false, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: pinToTop)))
++            entries.append(.MessageEntry(message, presentationData, isRead, entry.location, selection, ChatMessageEntryAttributes(rank: adminRank, isContact: entry.attributes.authorIsContact, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: message.index == associatedData.currentlyPlayingMessageId, isCentered: false, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: pinToTop, isHiddenPlaceholder: isHiddenPlaceholderMessage(message))))
+         }
+     }
+     
+@@ -510,12 +521,12 @@ func chatHistoryEntriesForView(
+                     if messages.count > 1, let groupingKey = messages[0].groupingKey {
+                         var groupMessages: [(Message, Bool, ChatHistoryMessageSelection, ChatMessageEntryAttributes, MessageHistoryEntryLocation?)] = []
+                         for message in messages {
+-                            groupMessages.append((message, false, .none, ChatMessageEntryAttributes(rank: adminRank, isContact: false, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: false, isCentered: false, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: false), nil))
++                            groupMessages.append((message, false, .none, ChatMessageEntryAttributes(rank: adminRank, isContact: false, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: false, isCentered: false, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: false, isHiddenPlaceholder: isHiddenPlaceholderMessage(message)), nil))
+                         }
+                         entries.insert(.MessageGroupEntry(groupingKey, groupMessages, presentationData), at: 0)
+                     } else {
+                         if !hasTopicCreated {
+-                            entries.insert(.MessageEntry(messages[0], presentationData, false, nil, selection, ChatMessageEntryAttributes(rank: adminRank, isContact: false, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[messages[0].id], isPlaying: false, isCentered: false, authorStoryStats: messages[0].author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: false)), at: 0)
++                            entries.insert(.MessageEntry(messages[0], presentationData, false, nil, selection, ChatMessageEntryAttributes(rank: adminRank, isContact: false, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[messages[0].id], isPlaying: false, isCentered: false, authorStoryStats: messages[0].author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: false, isHiddenPlaceholder: isHiddenPlaceholderMessage(messages[0]))), at: 0)
+                         }
+                     }
+                     
+@@ -866,6 +877,11 @@ func chatHistoryEntriesForView(
+         }
+     }
+     
++    if !hiddenGroupMessageAuthors.isEmpty {
++        // Hide Messages concept: fold consecutive hidden messages from the same author on the same day.
++        collapseHiddenGroupMessagePlaceholders(&entries)
++    }
++    
+     if isMusicPlaylist && entries.count == 1 {
+         return ([], currentState)
+     }
+diff --git a/submodules/TelegramUI/Sources/ChatHistoryListNode.swift b/submodules/TelegramUI/Sources/ChatHistoryListNode.swift
+index 0fb1ee1031..380c41b785 100644
+--- a/submodules/TelegramUI/Sources/ChatHistoryListNode.swift
++++ b/submodules/TelegramUI/Sources/ChatHistoryListNode.swift
+@@ -37,6 +37,7 @@ import UrlHandling
+ import TextFormat
+ import ChatNewThreadInfoItem
+ import PhoneNumberFormat
++import HiddenGroupMessages
+ import Postbox
+ 
+ struct ChatTopVisibleMessageRange: Equatable {
+@@ -270,7 +271,13 @@ private func mappedInsertEntries(context: AccountContext, chatLocation: ChatLoca
+                 let item: ListViewItem
+                 switch mode {
+                     case .bubbles:
+-                        item = ChatMessageItemImpl(presentationData: presentationData, context: context, chatLocation: chatLocation, associatedData: associatedData, controllerInteraction: controllerInteraction, content: .message(message: message, read: read, selection: selection, attributes: attributes, location: location), disableDate: disableFloatingDateHeaders || message.timestamp < 10)
++                        if attributes.isHiddenPlaceholder, let authorId = message.author?.id {
++                            let ids = attributes.hiddenPlaceholderMessageIds.isEmpty ? [message.id] : attributes.hiddenPlaceholderMessageIds
++                            let maxIndex = attributes.hiddenPlaceholderMaxIndex ?? message.index
++                            item = HiddenGroupMessagePlaceholderItem(authorId: authorId, messageIds: ids, maxMessageIndex: maxIndex, timestamp: entry.entry.index.timestamp, isInSelectionMode: selection != .none, presentationData: presentationData, controllerInteraction: controllerInteraction, context: context)
++                        } else {
++                            item = ChatMessageItemImpl(presentationData: presentationData, context: context, chatLocation: chatLocation, associatedData: associatedData, controllerInteraction: controllerInteraction, content: .message(message: message, read: read, selection: selection, attributes: attributes, location: location), disableDate: disableFloatingDateHeaders || message.timestamp < 10)
++                        }
+                     case let .list(_, _, displayHeaders, hintLinks, isGlobalSearch, _):
+                         let displayHeader: Bool
+                         switch displayHeaders {
+@@ -288,7 +295,13 @@ private func mappedInsertEntries(context: AccountContext, chatLocation: ChatLoca
+                 let item: ListViewItem
+                 switch mode {
+                     case .bubbles:
+-                        item = ChatMessageItemImpl(presentationData: presentationData, context: context, chatLocation: chatLocation, associatedData: associatedData, controllerInteraction: controllerInteraction, content: .group(messages: messages), disableDate: disableFloatingDateHeaders)
++                        if let firstMessage = messages.first, firstMessage.3.isHiddenPlaceholder, let authorId = firstMessage.0.author?.id {
++                            let ids = firstMessage.3.hiddenPlaceholderMessageIds.isEmpty ? messages.map { $0.0.id } : firstMessage.3.hiddenPlaceholderMessageIds
++                            let maxIndex = firstMessage.3.hiddenPlaceholderMaxIndex ?? entry.entry.index
++                            item = HiddenGroupMessagePlaceholderItem(authorId: authorId, messageIds: ids, maxMessageIndex: maxIndex, timestamp: entry.entry.index.timestamp, isInSelectionMode: firstMessage.2 != .none, presentationData: presentationData, controllerInteraction: controllerInteraction, context: context)
++                        } else {
++                            item = ChatMessageItemImpl(presentationData: presentationData, context: context, chatLocation: chatLocation, associatedData: associatedData, controllerInteraction: controllerInteraction, content: .group(messages: messages), disableDate: disableFloatingDateHeaders)
++                        }
+                     case .list:
+                         assertionFailure()
+                         item = ListMessageItem(presentationData: presentationData, systemStyle: systemStyle, context: context, chatLocation: chatLocation, interaction: ListMessageItemInteraction(controllerInteraction: controllerInteraction), message: messages[0].0, selection: .none, displayHeader: false)
+@@ -325,7 +338,13 @@ private func mappedUpdateEntries(context: AccountContext, chatLocation: ChatLoca
+                 let item: ListViewItem
+                 switch mode {
+                     case .bubbles:
+-                        item = ChatMessageItemImpl(presentationData: presentationData, context: context, chatLocation: chatLocation, associatedData: associatedData, controllerInteraction: controllerInteraction, content: .message(message: message, read: read, selection: selection, attributes: attributes, location: location), disableDate: disableFloatingDateHeaders || message.timestamp < 10)
++                        if attributes.isHiddenPlaceholder, let authorId = message.author?.id {
++                            let ids = attributes.hiddenPlaceholderMessageIds.isEmpty ? [message.id] : attributes.hiddenPlaceholderMessageIds
++                            let maxIndex = attributes.hiddenPlaceholderMaxIndex ?? message.index
++                            item = HiddenGroupMessagePlaceholderItem(authorId: authorId, messageIds: ids, maxMessageIndex: maxIndex, timestamp: entry.entry.index.timestamp, isInSelectionMode: selection != .none, presentationData: presentationData, controllerInteraction: controllerInteraction, context: context)
++                        } else {
++                            item = ChatMessageItemImpl(presentationData: presentationData, context: context, chatLocation: chatLocation, associatedData: associatedData, controllerInteraction: controllerInteraction, content: .message(message: message, read: read, selection: selection, attributes: attributes, location: location), disableDate: disableFloatingDateHeaders || message.timestamp < 10)
++                        }
+                     case let .list(_, _, displayHeaders, hintLinks, isGlobalSearch, _):
+                         let displayHeader: Bool
+                         switch displayHeaders {
+@@ -343,7 +362,13 @@ private func mappedUpdateEntries(context: AccountContext, chatLocation: ChatLoca
+                 let item: ListViewItem
+                 switch mode {
+                     case .bubbles:
+-                        item = ChatMessageItemImpl(presentationData: presentationData, context: context, chatLocation: chatLocation, associatedData: associatedData, controllerInteraction: controllerInteraction, content: .group(messages: messages), disableDate: disableFloatingDateHeaders)
++                        if let firstMessage = messages.first, firstMessage.3.isHiddenPlaceholder, let authorId = firstMessage.0.author?.id {
++                            let ids = firstMessage.3.hiddenPlaceholderMessageIds.isEmpty ? messages.map { $0.0.id } : firstMessage.3.hiddenPlaceholderMessageIds
++                            let maxIndex = firstMessage.3.hiddenPlaceholderMaxIndex ?? entry.entry.index
++                            item = HiddenGroupMessagePlaceholderItem(authorId: authorId, messageIds: ids, maxMessageIndex: maxIndex, timestamp: entry.entry.index.timestamp, isInSelectionMode: firstMessage.2 != .none, presentationData: presentationData, controllerInteraction: controllerInteraction, context: context)
++                        } else {
++                            item = ChatMessageItemImpl(presentationData: presentationData, context: context, chatLocation: chatLocation, associatedData: associatedData, controllerInteraction: controllerInteraction, content: .group(messages: messages), disableDate: disableFloatingDateHeaders)
++                        }
+                     case .list:
+                         assertionFailure()
+                         item = ListMessageItem(presentationData: presentationData, systemStyle: systemStyle, context: context, chatLocation: chatLocation, interaction: ListMessageItemInteraction(controllerInteraction: controllerInteraction), message: messages[0].0, selection: .none, displayHeader: false)
+@@ -411,7 +436,8 @@ private func extractAssociatedData(
+     isInline: Bool,
+     showSensitiveContent: Bool,
+     isSuspiciousPeer: Bool,
+-    accountCountry: String?
++    accountCountry: String?,
++    hiddenGroupMessages: HiddenGroupMessagesSettings
+ ) -> ChatMessageItemAssociatedData {
+     var automaticDownloadPeerId: EnginePeer.Id?
+     var automaticMediaDownloadPeerType: MediaAutoDownloadPeerType = .channel
+@@ -472,7 +498,9 @@ private func extractAssociatedData(
+         automaticDownloadPeerId = message.peerId
+     }
+     
+-    return ChatMessageItemAssociatedData(automaticDownloadPeerType: automaticMediaDownloadPeerType, automaticDownloadPeerId: automaticDownloadPeerId, automaticDownloadNetworkType: automaticDownloadNetworkType, preferredStoryHighQuality: preferredStoryHighQuality, isRecentActions: false, subject: subject, contactsPeerIds: contactsPeerIds, channelDiscussionGroup: channelDiscussionGroup, animatedEmojiStickers: animatedEmojiStickers, additionalAnimatedEmojiStickers: additionalAnimatedEmojiStickers, premiumGiftStickers: premiumGiftStickers, tonGiftStickers: tonGiftStickers, currentlyPlayingMessageId: currentlyPlayingMessageId, isCopyProtectionEnabled: isCopyProtectionEnabled, availableReactions: availableReactions, availableMessageEffects: availableMessageEffects, savedMessageTags: savedMessageTags, defaultReaction: defaultReaction, areStarReactionsEnabled: areStarReactionsEnabled, isPremium: isPremium, accountPeer: accountPeer, alwaysDisplayTranscribeButton: alwaysDisplayTranscribeButton, topicAuthorId: topicAuthorId, hasBots: hasBots, translateToLanguage: translateToLanguage, maxReadStoryId: maxReadStoryId, recommendedChannels: recommendedChannels, audioTranscriptionTrial: audioTranscriptionTrial, chatThemes: chatThemes, deviceContactsNumbers: deviceContactsNumbers, isInline: isInline, showSensitiveContent: showSensitiveContent, isSuspiciousPeer: isSuspiciousPeer, accountCountry: accountCountry, isParticipant: isParticipant, invitedOn: invitedOn)
++    let hiddenGroupMessagesState = hiddenGroupMessages.placeholderState(chatPeerId: chatLocation.peerId)
++    
++    return ChatMessageItemAssociatedData(automaticDownloadPeerType: automaticMediaDownloadPeerType, automaticDownloadPeerId: automaticDownloadPeerId, automaticDownloadNetworkType: automaticDownloadNetworkType, preferredStoryHighQuality: preferredStoryHighQuality, isRecentActions: false, subject: subject, contactsPeerIds: contactsPeerIds, channelDiscussionGroup: channelDiscussionGroup, animatedEmojiStickers: animatedEmojiStickers, additionalAnimatedEmojiStickers: additionalAnimatedEmojiStickers, premiumGiftStickers: premiumGiftStickers, tonGiftStickers: tonGiftStickers, currentlyPlayingMessageId: currentlyPlayingMessageId, isCopyProtectionEnabled: isCopyProtectionEnabled, availableReactions: availableReactions, availableMessageEffects: availableMessageEffects, savedMessageTags: savedMessageTags, defaultReaction: defaultReaction, areStarReactionsEnabled: areStarReactionsEnabled, isPremium: isPremium, accountPeer: accountPeer, alwaysDisplayTranscribeButton: alwaysDisplayTranscribeButton, topicAuthorId: topicAuthorId, hasBots: hasBots, translateToLanguage: translateToLanguage, maxReadStoryId: maxReadStoryId, recommendedChannels: recommendedChannels, audioTranscriptionTrial: audioTranscriptionTrial, chatThemes: chatThemes, deviceContactsNumbers: deviceContactsNumbers, isInline: isInline, showSensitiveContent: showSensitiveContent, isSuspiciousPeer: isSuspiciousPeer, accountCountry: accountCountry, isParticipant: isParticipant, invitedOn: invitedOn, hiddenGroupMessageAuthors: hiddenGroupMessagesState.authors, revealedHiddenGroupMessages: hiddenGroupMessagesState.revealed)
+ }
+ 
+ private extension ChatHistoryLocationInput {
+@@ -1291,6 +1319,25 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
+                         }
+                     }
+                 }
++                if HiddenGroupMessagesConcept.isEnabled {
++                    strongSelf.forEachVisibleItemNode { itemNode in
++                        if let placeholderNode = itemNode as? HiddenGroupMessagePlaceholderItemNode, let item = placeholderNode.item, let itemFrame = strongSelf.listView.itemNodeFrame(placeholderNode) {
++                            if itemFrame.maxY < strongSelf.insets.top {
++                                return
++                            }
++                            let matches = itemFrame.minY >= strongSelf.insets.top - 100.0 || (lastMessageId.map { item.messageIds.contains($0) } ?? false)
++                            if matches && (strongSelf.chatLocation.threadId == nil || item.maxMessageIndex.id.namespace == Namespaces.Message.Cloud) {
++                                if let maxMessageValue = maxMessage {
++                                    if maxMessageValue < item.maxMessageIndex {
++                                        maxMessage = item.maxMessageIndex
++                                    }
++                                } else {
++                                    maxMessage = item.maxMessageIndex
++                                }
++                            }
++                        }
++                    }
++                }
+                 if let maxMessage {
+                     strongSelf.updateMaxVisibleReadIncomingMessageIndex(maxMessage)
+                 }
+@@ -1962,6 +2009,8 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
+             translationState = .single(nil)
+         }
+         
++        let hiddenGroupMessagesState = hiddenGroupMessagesSettings(account: self.context.account)
++        
+         let promises = combineLatest(
+             self.historyAppearsClearedPromise.get(),
+             self.pendingUnpinnedAllMessagesPromise.get(),
+@@ -1969,7 +2018,8 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
+             self.currentlyPlayingMessageIdPromise.get(),
+             self.scrollToMessageIdPromise.get(),
+             self.chatHasBotsPromise.get(),
+-            self.allAdMessagesPromise.get()
++            self.allAdMessagesPromise.get(),
++            hiddenGroupMessagesState
+         )
+         
+         let contentSettings = self.context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.ContentSettings())
+@@ -2083,7 +2133,7 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
+             contentSettings |> debug_measureTimeToFirstEvent(label: "chatHistoryNode_contentSettings")
+         ) |> debug_measureTimeToFirstEvent(label: "chatHistoryNode_firstChatHistoryTransition")).startStrict(next: { [weak self] update, chatPresentationData, selectedMessages, updatingMedia, networkType, preferredStoryHighQuality, animatedEmojiAndGiftStickers, additionalAnimatedEmojiStickers, customChannelDiscussionReadState, customThreadOutgoingReadState, availableReactions, availableMessageEffects, savedMessageTags, defaultReaction, accountPeer, accountCountry, suggestAudioTranscription, promises, topicAuthorId, translationState, maxReadStoryId, recommendedChannels, audioTranscriptionTrial, chatThemes, deviceContactsNumbers, contentSettings in
+             let (animatedEmojiStickers, premiumGiftStickers, tonGiftStickers) = animatedEmojiAndGiftStickers
+-            let (historyAppearsCleared, pendingUnpinnedAllMessages, pendingRemovedMessages, currentlyPlayingMessageIdAndType, scrollToMessageId, chatHasBots, allAdMessages) = promises
++            let (historyAppearsCleared, pendingUnpinnedAllMessages, pendingRemovedMessages, currentlyPlayingMessageIdAndType, scrollToMessageId, chatHasBots, allAdMessages, hiddenGroupMessages) = promises
+             
+             if measure_isFirstTime {
+                 measure_isFirstTime = false
+@@ -2338,7 +2388,7 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
+                 }
+                 self?.holdsReadsForSender.set(holdsReadsForSender)
+                 
+-                let associatedData = extractAssociatedData(chatLocation: chatLocation, view: view, automaticDownloadNetworkType: networkType, preferredStoryHighQuality: preferredStoryHighQuality, animatedEmojiStickers: animatedEmojiStickers, additionalAnimatedEmojiStickers: additionalAnimatedEmojiStickers, premiumGiftStickers: premiumGiftStickers, tonGiftStickers: tonGiftStickers, subject: subject, currentlyPlayingMessageId: currentlyPlayingMessageIdAndType?.0, isCopyProtectionEnabled: isCopyProtectionEnabled, availableReactions: availableReactions, availableMessageEffects: availableMessageEffects, savedMessageTags: savedMessageTags, defaultReaction: defaultReaction.0, areStarReactionsEnabled: defaultReaction.1, isPremium: isPremium, alwaysDisplayTranscribeButton: alwaysDisplayTranscribeButton, accountPeer: accountPeer, topicAuthorId: topicAuthorId, hasBots: chatHasBots, translateToLanguage: translateToLanguage?.toLang, maxReadStoryId: maxReadStoryId, recommendedChannels: recommendedChannels, audioTranscriptionTrial: audioTranscriptionTrial, chatThemes: chatThemes, deviceContactsNumbers: deviceContactsNumbers, isInline: !rotated, showSensitiveContent: contentSettings.ignoreContentRestrictionReasons.contains("sensitive"), isSuspiciousPeer: isSuspiciousPeer, accountCountry: accountCountry)
++                let associatedData = extractAssociatedData(chatLocation: chatLocation, view: view, automaticDownloadNetworkType: networkType, preferredStoryHighQuality: preferredStoryHighQuality, animatedEmojiStickers: animatedEmojiStickers, additionalAnimatedEmojiStickers: additionalAnimatedEmojiStickers, premiumGiftStickers: premiumGiftStickers, tonGiftStickers: tonGiftStickers, subject: subject, currentlyPlayingMessageId: currentlyPlayingMessageIdAndType?.0, isCopyProtectionEnabled: isCopyProtectionEnabled, availableReactions: availableReactions, availableMessageEffects: availableMessageEffects, savedMessageTags: savedMessageTags, defaultReaction: defaultReaction.0, areStarReactionsEnabled: defaultReaction.1, isPremium: isPremium, alwaysDisplayTranscribeButton: alwaysDisplayTranscribeButton, accountPeer: accountPeer, topicAuthorId: topicAuthorId, hasBots: chatHasBots, translateToLanguage: translateToLanguage?.toLang, maxReadStoryId: maxReadStoryId, recommendedChannels: recommendedChannels, audioTranscriptionTrial: audioTranscriptionTrial, chatThemes: chatThemes, deviceContactsNumbers: deviceContactsNumbers, isInline: !rotated, showSensitiveContent: contentSettings.ignoreContentRestrictionReasons.contains("sensitive"), isSuspiciousPeer: isSuspiciousPeer, accountCountry: accountCountry, hiddenGroupMessages: hiddenGroupMessages)
+                 
+                 var includeEmbeddedSavedChatInfo = false
+                 if case let .replyThread(message) = chatLocation, message.peerId == context.account.peerId, !rotated {
+diff --git a/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift b/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
+index 1ade8c01dc..038f3a964c 100644
+--- a/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
++++ b/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
+@@ -1,6 +1,7 @@
+ import Foundation
+ import UIKit
+ import TelegramCore
++import HiddenGroupMessages
+ import AsyncDisplayKit
+ import Display
+ import UIKit
+@@ -957,9 +958,13 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
+         return (data, updatingMessageMedia, infoSummaryData, appConfig, isMessageRead, messageViewsPrivacyTips, availableReactions, translationSettings, loggingSettings, notificationSoundList, accountPeer)
+     }
+     
+-    return dataSignal
++    return combineLatest(
++        dataSignal,
++        hiddenGroupMessagesSettings(account: context.account) |> take(1)
++    )
+     |> deliverOnMainQueue
+-    |> map { [context] data, updatingMessageMedia, infoSummaryData, appConfig, isMessageRead, messageViewsPrivacyTips, availableReactions, translationSettings, loggingSettings, notificationSoundList, accountPeer -> ContextController.Items in
++    |> map { [context] combined, hiddenGroupMessages -> ContextController.Items in
++        let (data, updatingMessageMedia, infoSummaryData, appConfig, isMessageRead, _, availableReactions, translationSettings, loggingSettings, notificationSoundList, accountPeer) = combined
+         let isPremium = accountPeer?.isPremium ?? false
+ 
+         var actions: [ContextMenuItem] = []
+@@ -1970,6 +1975,11 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
+             })))
+         }
+         
++        // Hide Messages concept: moderation action next to Report/Select (does not shift Reply/Copy).
++        if let item = hiddenGroupMessagesContextMenuItem(context: context, chatPeerId: chatPresentationInterfaceState.chatLocation.peerId, chatPeer: chatPresentationInterfaceState.renderedPeer?.peer, messages: messages, settings: hiddenGroupMessages, strings: chatPresentationInterfaceState.strings, controllerInteraction: controllerInteraction) {
++            actions.append(item)
++        }
++        
+         var clearCacheAsDelete = false
+         var hasViewStats = false
+         if let channel = message.peers[message.id.peerId] as? TelegramChannel, case .broadcast = channel.info, !isMigrated {
